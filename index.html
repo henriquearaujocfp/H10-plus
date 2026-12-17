@@ -1929,9 +1929,9 @@
                  points: t.points, stages: t.stages, ready: t.ready, cfg: t.cfg, rr: t.rr.map(r => Math.round(r[1])), res};
     tests.push(rec); saveTests();
     applyAdjust(rec);
-    if (hcCanWrite() && hcGranted.includes('w_vo2') && (res.vo2sub || res.vo2uth)) {
-      const v = res.vo2sub ? res.vo2sub.v : res.vo2uth;
-      if (v > 10 && v < 90) try { NATIVE.hcWrite('vo2', JSON.stringify({id: rec.id, t: rec.end, value: v, method: res.vo2sub ? 'other' : 'ratio'})); } catch (e) {}
+    const vb = vo2Best(res);
+    if (hcCanWrite() && hcGranted.includes('w_vo2') && vb) {
+      if (vb.v > 10 && vb.v < 90) try { NATIVE.hcWrite('vo2', JSON.stringify({id: rec.id, t: rec.end, value: vb.v, method: /Uth/.test(vb.m) ? 'ratio' : 'other'})); } catch (e) {}
     }
     test = null; syncAwake();
     $('testOv').classList.add('hidden');
@@ -1943,15 +1943,20 @@
     const H = trendStats(seriesFor('deitado'), 'hr');
     return H ? {v: H.cur, src: 'média de 7 dias da medição de repouso (deitado)'} : {v: +$('fcrep').value || 60, src: 'valor de Configuração'};
   }
+  // FCmáx de referência = a MAIOR entre a deste teste, a maior já medida (teste ou treino) e a de Configuração.
+  // Um teste que para antes da exaustão real não pode rebaixar a FCmáx (isso comprimia as zonas e inflava estimativas).
   function hrMaxRef(own){
-    if (own) return {v: own, src: 'medida neste teste'};
-    const med = +store.get('fcmaxMed', 0);
-    if (med) return {v: med, src: 'medida em teste anterior'};
+    const med = +store.get('fcmaxMed', 0), cfgv = +store.get('fcmax', 0);
+    const c = [[own || 0, 'medida neste teste'], [med, 'maior FC já medida (teste ou treino)'], [cfgv, 'valor de Configuração']].filter(x => x[0] > 0);
+    if (c.length) {
+      const b = c.reduce((a, x) => x[0] > a[0] ? x : a);
+      return {v: b[0], src: b[1] + (own && b[0] > own ? `; este teste chegou a ${own}` : '')};
+    }
     const age = +$('idade').value || 41;
     return {v: Math.round(208 - 0.7 * age), src: 'estimada pela idade (Tanaka), erro de ~±10 bpm', est: true};
   }
 
-  function analyzeTest(t){
+  function analyzeTest(t, prevHrmax){
     const all = t.points;
     const res = {nAll: all.length, artMean: all.length ? all.reduce((a, b) => a + b.art, 0) / all.length : 0};
     const pts = all.filter(p => p.art <= 5 && p.a1 >= 0.3 && p.a1 <= 1.1);
@@ -1969,6 +1974,22 @@
       }
     }
     res.quality = res.r2 >= 0.6 && res.nPts >= 15 && res.artMean <= 3 ? 'boa' : res.r2 >= 0.4 && res.nPts >= 10 ? 'aceitável' : 'baixa';
+    // 2ª estimativa, local: alfa1 mediano de cada etapa (só pontos cuja janela de 2 min cai dentro da etapa) e
+    // cruzamento interpolado entre etapas vizinhas. A reta única do teste inteiro supõe queda linear do alfa1;
+    // quando a curva não é linear, a reta afasta VT1 e VT2 e as duas estimativas divergem.
+    const stA = (t.stages || []).map(s => {
+      const s0 = s.idx === 0 ? 0 : t.warm + (s.idx - 1) * t.stageSec, s1 = s0 + s.dur;
+      const ps = all.filter(p => p.art <= 5 && p.s >= s0 + Math.min(120, s.dur * 0.6) && p.s <= s1).map(p => p.a1);
+      return ps.length >= 2 ? {hr: s.hr30, a1: median(ps)} : null;
+    }).filter(Boolean);
+    const cross = thr => { for (let i = 1; i < stA.length; i++) { const a = stA[i - 1], b = stA[i];
+      if (a.a1 >= thr && b.a1 < thr) return +(a.hr + (a.a1 - thr) / (a.a1 - b.a1) * (b.hr - a.hr)).toFixed(1); } return null; };
+    res.vt1Stage = cross(0.75); res.vt2Stage = cross(0.5);
+    const d1 = res.vt1 && res.vt1Stage ? Math.abs(res.vt1 - res.vt1Stage) : 0, d2 = res.vt2 && res.vt2Stage ? Math.abs(res.vt2 - res.vt2Stage) : 0;
+    if (Math.max(d1, d2) > 6) {
+      res.disagree = Math.round(Math.max(d1, d2));
+      res.quality = res.quality === 'boa' ? 'aceitável' : 'baixa';
+    }
     // FCmáx: maior média móvel de 5 s
     if (t.maximal && t.hr) {
       let best = 0;
@@ -1978,16 +1999,36 @@
       }
       if (best) res.hrmax = Math.round(best);
     }
+    if (!res.hrmax && prevHrmax) res.hrmax = prevHrmax;   // reanálise de teste salvo (a FC bruta não é guardada)
     const weight = t.cfg.weight;
     const hrMax = hrMaxRef(res.hrmax), hrRest = hrRestRef();
     res.hrMaxRef = hrMax; res.hrRestRef = hrRest;
     // VO2máx pela carga (ACSM): regressão FC × VO2 das etapas entre 110 bpm e 85% da FCmáx, extrapolada à FCmáx
     if (t.mode !== 'livre') {
-      const st = t.stages.filter(s => s.dur >= 90 && s.hr30 >= 110 && s.hr30 <= 0.85 * hrMax.v);
+      let st = t.stages.filter(s => s.dur >= 90 && s.hr30 >= 110 && s.hr30 <= 0.85 * hrMax.v);
+      // Esteira: o ACSM usa uma equação para caminhada (< 8 km/h) e outra para corrida (≥ 8 km/h), com VO2 quase
+      // dobrando na troca. Misturar etapas dos dois lados cria um salto artificial, inclina a reta FC × VO2 e
+      // infla a extrapolação até a FCmáx. Usa só etapas do mesmo lado (o que tiver mais etapas).
+      if (t.mode === 'esteira') {
+        const run = st.filter(s => s.load >= 8), walk = st.filter(s => s.load < 8);
+        if (run.length && walk.length) res.vo2mixed = true;
+        st = run.length >= walk.length ? run : walk;
+      }
       const v = st.map(s => vo2Load(t.mode, s.load, t.p, weight));
-      if (st.length >= 2 && v.every(x => x)) {
+      if (st.length >= 3 && v.every(x => x)) {
         const lr = linreg(st.map(s => s.hr30), v);
-        if (lr.m > 0) res.vo2sub = {v: +(lr.b + lr.m * hrMax.v).toFixed(1), n: st.length, r2: lr.r2};
+        if (lr.m > 0) res.vo2sub = {v: +(lr.b + lr.m * hrMax.v).toFixed(1), n: st.length, r2: lr.r2, ok: lr.r2 >= 0.9};
+        if (res.vo2sub && !res.vo2sub.ok) res.vo2sub.why = `R² ${lr.r2.toFixed(2)} < 0,90`;
+      }
+      // VO2 de pico: VO2 (ACSM) da última etapa sustentada ≥ 60 s, só em teste até a exaustão que chegou a ≥ 95% da FCmáx de referência
+      if (t.maximal) {
+        const lastSt = t.stages.filter(s => s.idx >= 1 && s.dur >= 60).pop();
+        const vp = lastSt ? vo2Load(t.mode, lastSt.load, t.p, weight) : null;
+        if (vp) res.vo2peak = {v: +vp.toFixed(1), load: lastSt.load, hr: Math.round(lastSt.hr30), dur: lastSt.dur,
+                               ok: !!res.hrmax && res.hrmax >= 0.95 * hrMax.v};
+      }
+      if (res.vo2sub && res.vo2peak && res.vo2peak.ok && res.vo2sub.v > res.vo2peak.v * 1.1) {
+        res.vo2sub.ok = false; res.vo2sub.why = `acima do VO2 da última etapa (${fmt1(res.vo2peak.v)})`;
       }
       const ls = t.stages.filter(s => s.idx >= 1);
       if (ls.length >= 2) {
@@ -2000,11 +2041,69 @@
     }
     // razão de FC (Uth et al., 2004)
     res.vo2uth = +(15.3 * hrMax.v / hrRest.v).toFixed(1);
+    res.v = 2;
     return res;
+  }
+  // melhor estimativa disponível, na ordem de confiabilidade (todas são estimativas; nenhuma é medida de gases)
+  function vo2Best(r){
+    if (!r) return null;
+    if (r.vo2peak && r.vo2peak.ok) return {v: r.vo2peak.v, m: 'pico pela carga da última etapa (ACSM)'};
+    if (r.vo2sub && r.vo2sub.ok !== false) return {v: r.vo2sub.v, m: 'carga submáxima extrapolada (ACSM)'};
+    if (r.vo2uth) return {v: r.vo2uth, m: 'razão de FC (Uth)'};
+    return null;
+  }
+
+  // ---------- alfa1 dos treinos como verificação dos limiares ----------
+  // Treinos de cardio em ritmo estável geram muitos pontos de alfa1 × FC. Se o alfa1 fica ≥ 0,75 em ≥ 90% do tempo
+  // até uma FC, o VT1 dificilmente está abaixo dela (a fadiga do treino tende a BAIXAR o alfa1, o que torna essa
+  // verificação conservadora). Faixas de 4 bpm com pelo menos 15 pontos; exclui os 5 primeiros min de cada treino.
+  function trainA1Profile(center, excl){
+    const pts = [];
+    for (const w of workouts) {
+      if (w.type === 'forca' || !w.a1 || Math.abs(w.start - center) > 28 * DAY) continue;
+      if (excl && w.start <= (excl.end || excl.start) && w.end >= excl.start) continue;
+      for (const p of w.a1) if (p[0] >= 300 && p[2] > 0) pts.push(p);
+    }
+    if (pts.length < 30) return null;
+    const bins = {};
+    for (const p of pts) { const b = Math.floor(p[2] / 4) * 4; const o = bins[b] || (bins[b] = {lo: b, n: 0, hi: 0}); o.n++; if (p[1] >= 0.75) o.hi++; }
+    const B = Object.values(bins).filter(b => b.n >= 15).sort((a, b) => a.lo - b.lo);
+    let floor = null, ceil = null;
+    for (const b of B) if (b.hi / b.n >= 0.9) floor = b.lo + 4;
+    for (const b of B) if (b.hi / b.n <= 0.5) { ceil = b.lo; break; }
+    return {floor, ceil, n: pts.length};
+  }
+  function testConflict(t){
+    const r = t.res; if (!r || !r.vt1Ok || !r.vt1) return null;
+    const P = trainA1Profile(t.start, t); if (!P) return null;
+    if (P.floor && r.vt1 < P.floor - 4) return {P, msg: `VT1 do teste (${Math.round(r.vt1)}) abaixo do que os treinos mostram: alfa1 ≥ 0,75 em ≥ 90% do tempo até ${P.floor} bpm (${P.n} pontos, ±28 dias).`};
+    if (P.ceil && r.vt1 > P.ceil + 4) return {P, msg: `VT1 do teste (${Math.round(r.vt1)}) acima do que os treinos mostram: alfa1 < 0,75 na maior parte do tempo a partir de ${P.ceil} bpm (${P.n} pontos).`};
+    return {P, ok: true};
+  }
+  function reanalyzeTests(){
+    let ch = false;
+    for (const t of tests) {
+      if (!t.points || !t.stages || (t.res && t.res.v === 2)) continue;
+      try { const r = analyzeTest(t, t.res && t.res.hrmax); t.res = r; ch = true; } catch (e) { console.error(e); }
+    }
+    if (ch) saveTests();
+  }
+  // maior FC sustentada por 5 s em qualquer treino ou teste salvo; a FCmáx só sobe
+  function syncObservedMax(){
+    let best = 0;
+    for (const w of workouts) {
+      const h = w.hr || [];
+      for (let i = 4; i < h.length; i++) { let m = Infinity; for (let k = i - 4; k <= i; k++) m = Math.min(m, h[k] || 0); if (m > best && m < 230) best = m; }
+    }
+    for (const t of tests) if (t.res && t.res.hrmax > best) best = t.res.hrmax;
+    const med = +store.get('fcmaxMed', 0);
+    if (best > med) store.set('fcmaxMed', best);
+    const m2 = Math.max(best, med);
+    if (m2 > fcmax()) { $('fcmax').value = m2; store.set('fcmax', m2); }
   }
 
   function goodTests(){
-    return tests.filter(t => t.res && t.res.vt1Ok && t.res.vt2Ok && t.res.quality !== 'baixa' && !(t.ready && t.ready.status === 'baixa'))
+    return tests.filter(t => t.res && t.res.vt1Ok && t.res.vt2Ok && t.res.quality !== 'baixa' && !(t.ready && t.ready.status === 'baixa') && !((testConflict(t) || {}).msg))
                 .sort((a, b) => b.start - a.start);
   }
   const median = a => { const s = [...a].sort((x, y) => x - y), m = Math.floor(s.length / 2); return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
@@ -2015,7 +2114,8 @@
   }
   function applyZones(vt1, vt2, src, hrmax){
     store.set('zvt1', vt1); store.set('zvt2', vt2); store.set('zsrc', src); store.set('zmode', 'limiar');
-    if (hrmax) { store.set('fcmaxMed', hrmax); $('fcmax').value = hrmax; store.set('fcmax', hrmax); }
+    // só sobe: a FCmáx é a maior já observada, nunca a de um teste que parou antes
+    if (hrmax && hrmax > Math.max(+store.get('fcmaxMed', 0), fcmax())) { store.set('fcmaxMed', hrmax); $('fcmax').value = hrmax; store.set('fcmax', hrmax); }
     $('zmode').value = 'limiar';
     renderZInfo(); renderZones(); draw(); renderTestCard(); pushWearConfig();
   }
@@ -2103,6 +2203,8 @@
         ${unit ? `<p class="status-line">Carga no VT1 ${ld(r.vt1Load)} · no VT2 ${ld(r.vt2Load)}</p>` : ''}
         <span class="conf ${qcls}">Qualidade ${r.quality}: R² ${r.r2 != null ? r.r2.toFixed(2) : '--'} · ${r.nPts} pontos válidos · artefatos ${r.artMean.toFixed(1)}%</span>
         ${(!r.vt1Ok || !r.vt2Ok) ? '<p class="msg">* Valor extrapolado: o alfa1 não cruzou esse limiar durante o teste. Não é usado para definir zonas.</p>' : ''}
+        <p class="msg">Por etapa (alfa1 mediano de cada etapa, cruzamento interpolado): VT1 ${r.vt1Stage ? Math.round(r.vt1Stage) : '--'} · VT2 ${r.vt2Stage ? Math.round(r.vt2Stage) : '--'} bpm.${r.disagree ? ` <b>Diferença de ${r.disagree} bpm em relação à reta</b>: o alfa1 não caiu de forma linear neste teste, por isso a qualidade foi rebaixada um nível.` : ''}</p>
+        ${(() => { const c = testConflict(t); return c && c.msg ? `<p class="msg" style="border-left:3px solid #e5484d;padding-left:8px"><b>Diverge dos treinos.</b> ${c.msg} Este teste fica fora da mediana das zonas.</p>` : c && c.ok ? `<p class="msg">Treinos (±28 dias, ${c.P.n} pontos de alfa1): ${c.P.floor ? `alfa1 ≥ 0,75 em ≥ 90% do tempo até ${c.P.floor} bpm` : 'sem faixa com ≥ 90% abaixo do VT1'}${c.P.ceil ? `; maioria < 0,75 a partir de ${c.P.ceil} bpm` : ''} — compatível com o VT1 do teste.</p>` : ''; })()}
         ${t.maximal ? '' : '<p class="msg">Teste submáximo: FCmáx não medida.</p>'}
         ${(() => { const a = autoAdjust(t); return a ? `<p class="msg" style="border-left:3px solid #58a6ff;padding-left:8px">${a.msg}</p>` : ''; })()}
         <p class="msg">Cafeína antes do teste: <b>${t.caf ? 'sim' : 'não'}</b> <button id="tCafToggle" style="margin-left:6px;padding:2px 10px">alterar</button></p>
@@ -2112,12 +2214,15 @@
         <p class="msg">Pontos cinza: janelas com mais de 5% de artefatos (excluídas). Linha azul: regressão linear entre alfa1 0,3 e 1,1.</p></section>
       <section class="card">
         <h2>VO2máx estimado</h2>
-        <div class="grid" style="grid-template-columns:repeat(2,1fr)">
-          <div class="stat"><b>${r.vo2sub ? fmt1(r.vo2sub.v) : '--'}</b><span>Pela carga (ACSM)</span></div>
+        <div class="grid">
+          <div class="stat"><b>${r.vo2peak ? fmt1(r.vo2peak.v) + (r.vo2peak.ok ? '' : '*') : '--'}</b><span>Pico pela carga</span></div>
+          <div class="stat"><b>${r.vo2sub ? fmt1(r.vo2sub.v) + (r.vo2sub.ok === false ? '*' : '') : '--'}</b><span>Submáx. extrapolado</span></div>
           <div class="stat"><b>${fmt1(r.vo2uth)}</b><span>Razão de FC (Uth)</span></div>
         </div>
-        <p class="msg">${r.vo2sub ? `Pela carga: regressão FC × VO2 de ${r.vo2sub.n} etapas entre 110 bpm e 85% da FCmáx (R² ${r.vo2sub.r2.toFixed(2)}), extrapolada até a FCmáx. Erro típico de testes submáximos: ±10–20%.` : t.mode === 'livre' ? 'Pela carga: indisponível no modo livre.' : 'Pela carga: precisa de peso informado e de pelo menos 2 etapas entre 110 bpm e 85% da FCmáx.'}</p>
-        <p class="msg">Razão de FC: 15,3 × FCmáx ÷ FC de repouso. FCmáx ${r.hrMaxRef.v} (${r.hrMaxRef.src}); FC de repouso ${r.hrRestRef.v.toFixed(0)} (${r.hrRestRef.src}). Erro de ~4,5% com FCmáx medida e ~7,8% com FCmáx estimada, no estudo original com homens treinados.</p>
+        ${vo2Best(r) ? `<p class="status-line">Valor usado no resumo e no Health Connect: <b>${fmt1(vo2Best(r).v)}</b> (${vo2Best(r).m}).</p>` : ''}
+        <p class="msg">${r.vo2peak ? `Pico: VO2 do ACSM na última etapa sustentada (${fmtLoad(t.mode, r.vo2peak.load, t.p)}, ${r.vo2peak.dur} s, FC ${r.vo2peak.hr}). ${r.vo2peak.ok ? 'Em etapas curtas, perto da exaustão, o ACSM tende a superestimar (o VO2 não chega ao estado estável e a esteira pode não estar calibrada).' : '* Não usado: o teste não chegou a 95% da FCmáx de referência.'}` : t.maximal ? 'Pico: sem etapa final de pelo menos 60 s.' : 'Pico: só em teste até a exaustão.'}</p>
+        <p class="msg">${r.vo2sub ? `Submáximo: regressão FC × VO2 de ${r.vo2sub.n} etapas entre 110 bpm e 85% da FCmáx (R² ${r.vo2sub.r2.toFixed(2)}), extrapolada até ${r.hrMaxRef.v} bpm.${r.vo2mixed ? ' Só etapas do mesmo lado da troca caminhada/corrida do ACSM (8 km/h).' : ''}${r.vo2sub.ok === false ? ` * Não usado: ${r.vo2sub.why}.` : ' Erro típico: ±10–20%.'}` : t.mode === 'livre' ? 'Submáximo: indisponível no modo livre.' : 'Submáximo: precisa de peso informado e de pelo menos 3 etapas entre 110 bpm e 85% da FCmáx, do mesmo lado da troca caminhada/corrida.'}</p>
+        <p class="msg">Razão de FC: 15,3 × FCmáx ÷ FC de repouso. FCmáx ${r.hrMaxRef.v} (${r.hrMaxRef.src}); FC de repouso ${r.hrRestRef.v.toFixed(0)} (${r.hrRestRef.src}). Erro de ~4,5% com FCmáx medida, no estudo original com homens treinados; FC de repouso alterada por medicamento ou estimulante distorce o valor.</p>
         <p class="msg">Em mL·kg⁻¹·min⁻¹. Para acompanhar a evolução, compare sempre o mesmo método e a mesma modalidade.</p>
       </section>
       <section class="card">
@@ -2128,7 +2233,7 @@
           ${med ? `<button id="applyMed" class="primary">Aplicar mediana</button>` : ''}
           ${canApplyThis ? `<button id="applyThis">Aplicar este teste</button>` : ''}
         </div>
-        ${r.hrmax && (med || canApplyThis) ? `<p class="msg">Ao aplicar, a FCmáx também passa para ${r.hrmax} bpm (medida).</p>` : ''}
+        ${r.hrmax && (med || canApplyThis) ? (r.hrmax > Math.max(+store.get('fcmaxMed', 0), fcmax()) ? `<p class="msg">Ao aplicar, a FCmáx também passa para ${r.hrmax} bpm (medida).</p>` : `<p class="msg">FCmáx mantida em ${Math.max(+store.get('fcmaxMed', 0), fcmax())} bpm: este teste chegou a ${r.hrmax}, abaixo da maior já registrada.</p>`) : ''}
       </section>
       <section class="card"><h2>Etapas</h2>
         <table><tr><th>Etapa</th><th>Carga</th><th>FC 30 s</th><th>alfa1</th></tr>
@@ -2138,7 +2243,9 @@
         <li><b>Medido:</b> intervalos RR batimento a batimento e FC. Artefatos (RR fora de 300–2000 ms ou com mais de 20% de diferença da mediana local) são substituídos pela mediana; janelas com mais de 5% de artefatos são descartadas.</li>
         <li><b>Calculado:</b> DFA alfa1 (escalas de 4 a 16 batimentos) em janelas de 2 min, a cada 5 s. VT1 e VT2 = FC em que a reta de regressão alfa1 × FC cruza 0,75 e 0,50, critério validado contra limiares ventilatórios (Rogers et al., 2021; Schaffarczyk et al., 2022). A concordância é boa em grupo; no indivíduo, espere alguns bpm de erro.</li>
         <li><b>Calculado:</b> FCmáx = maior média de 5 s, só em teste até a exaustão.</li>
-        <li><b>Estimado:</b> VO2 de cada etapa pelas equações do ACSM (esteira: caminhada abaixo de 8 km/h, corrida a partir de 8; bicicleta: 1,8 × trabalho ÷ peso + 7). Pressupõe esteira calibrada e, na bicicleta, potência real medida.</li>
+        <li><b>Estimado:</b> VO2 de cada etapa pelas equações do ACSM (esteira: caminhada abaixo de 8 km/h, corrida a partir de 8; bicicleta: 1,8 × trabalho ÷ peso + 7). Pressupõe esteira calibrada e, na bicicleta, potência real medida. A extrapolação submáxima não mistura etapas de caminhada e de corrida.</li>
+        <li><b>Calculado:</b> FCmáx de referência = a maior entre a deste teste, a maior já registrada (teste ou treino, 5 s sustentados) e a de Configuração. Um teste que para antes da exaustão não rebaixa a FCmáx.</li>
+        <li><b>Verificação:</b> limiares por etapa (alfa1 mediano de cada etapa) contra a reta do teste inteiro; e VT1 contra o alfa1 dos treinos de cardio dos 28 dias em volta. Divergência rebaixa a qualidade ou tira o teste da mediana.</li>
         <li><b>Estimado:</b> razão de FC de Uth et al. (2004), validada em homens treinados; em outros grupos o fator varia.</li>
         <li><b>Convenção:</b> zonas ancoradas no VT1 (início da Z3) e no VT2 (início da Z5); Z1 e Z2 começam em 80% e 92% do VT1; o limite Z3/Z4 é o ponto médio.</li>
       </ul></details>
@@ -2162,7 +2269,7 @@
     if (!g[0].length || !g[1].length) return '';
     const m = (a, f) => { const v = a.map(f).filter(x => x != null && isFinite(x)); return v.length ? v.reduce((x, y) => x + y, 0) / v.length : null; };
     const row = (lbl, a) => {
-      const vo = m(a, t => t.res.vo2sub ? t.res.vo2sub.v : null), vu = m(a, t => t.res.vo2uth);
+      const vo = m(a, t => t.res.vo2sub && t.res.vo2sub.ok !== false ? t.res.vo2sub.v : null), vu = m(a, t => t.res.vo2uth);
       return `<tr><td>${lbl} (${a.length})</td><td>${Math.round(m(a, t => t.res.vt1))}</td><td>${Math.round(m(a, t => t.res.vt2))}</td><td>${vo != null ? fmt1(vo) : '--'}</td><td>${vu != null ? fmt1(vu) : '--'}</td></tr>`;
     };
     const few = g[0].length < 3 || g[1].length < 3;
@@ -2177,7 +2284,7 @@
       const modeL = {esteira: 'Esteira', bike: 'Bicicleta', livre: 'Livre'}[t.mode];
       return `<button class="wkItem" data-tid="${t.id}">
         <div class="t1"><span>${modeL}${t.maximal ? '<span class="tag">máximo</span>' : ''}${t.ready && t.ready.status === 'baixa' ? '<span class="tag">fadiga</span>' : ''}${t.caf ? '<span class="tag">cafeína</span>' : ''}</span><span>${d.toLocaleDateString('pt-BR', {day: '2-digit', month: '2-digit', year: '2-digit'})}</span></div>
-        <div class="t2">VT1 ${r.vt1 ? Math.round(r.vt1) + (r.vt1Ok ? '' : '*') : '--'} · VT2 ${r.vt2 ? Math.round(r.vt2) + (r.vt2Ok ? '' : '*') : '--'}${r.hrmax ? ' · FCmáx ' + r.hrmax : ''} · VO2 ${r.vo2sub ? fmt1(r.vo2sub.v) : '--'} / ${fmt1(r.vo2uth)} · qualidade ${r.quality}</div></button>`;
+        <div class="t2">VT1 ${r.vt1 ? Math.round(r.vt1) + (r.vt1Ok ? '' : '*') : '--'} · VT2 ${r.vt2 ? Math.round(r.vt2) + (r.vt2Ok ? '' : '*') : '--'}${r.hrmax ? ' · FCmáx ' + r.hrmax : ''} · VO2 ${vo2Best(r) ? fmt1(vo2Best(r).v) : '--'} · qualidade ${r.quality}${(testConflict(t) || {}).msg ? ' · diverge dos treinos' : ''}</div></button>`;
     }).join('') : '<p class="msg">Nenhum teste ainda. Use "Teste guiado" na aba Monitor.</p>';
     $('testList').insertAdjacentHTML('beforeend', cafCompareHtml());
     const good = list.filter(t => t.res.vt1Ok && t.res.vt2Ok).reverse();
@@ -2581,9 +2688,16 @@ Regras: baseie-se nos dados; separe o que é dado do que é extrapolação; sem 
     const now = Date.now(), from = now - 14 * DAY;
     L.push(`# Monitor H10 — resumo de ${new Date().toLocaleDateString('pt-BR')}`);
     const zb = curZB();
-    L.push(`Perfil: FCmáx ${fcmax()} · FC repouso ${$('fcrep').value} · peso ${$('peso').value || '--'} kg · zonas (início) Z1 ${zb[0]} Z2 ${zb[1]} Z3 ${zb[2]} Z4 ${zb[3]} Z5 ${zb[4]} bpm · meta Z2 ${store.get('z2goal', '180')} min/sem`);
-    const lt = [...tests].reverse().find(t => t.res && t.res.vt1Ok);
-    if (lt) L.push(`Último teste guiado (${new Date(lt.end).toLocaleDateString('pt-BR')}, ${lt.mode}${lt.caf ? ', com cafeína' : ''}): VT1 ${Math.round(lt.res.vt1)} bpm${lt.res.vt1Load ? ' @ ' + f1(lt.res.vt1Load) : ''} · VT2 ${lt.res.vt2Ok ? Math.round(lt.res.vt2) + ' bpm' + (lt.res.vt2Load ? ' @ ' + f1(lt.res.vt2Load) : '') : 'não atingido'} · VO2 ${lt.res.vo2sub ? f1(lt.res.vo2sub.v) + ' (carga)' : lt.res.vo2uth ? f1(lt.res.vo2uth) + ' (razão FC)' : '--'}`);
+    const cz = curCfgZ();
+    L.push(`Perfil: FCmáx ${fcmax()} (${+store.get('fcmaxMed', 0) >= fcmax() ? 'maior já medida' : 'Configuração'}) · FC repouso ${$('fcrep').value} · peso ${$('peso').value || '--'} kg · zonas (início) Z1 ${zb[0]} Z2 ${zb[1]} Z3 ${zb[2]} Z4 ${zb[3]} Z5 ${zb[4]} bpm · ${cz.vt1 ? `zonas pelos limiares VT1 ${cz.vt1} / VT2 ${cz.vt2} (${store.get('zsrc', '')})` : 'zonas por % da FCmáx'} · meta Z2 ${store.get('z2goal', '180')} min/sem`);
+    const lt = [...tests].sort((a, b) => a.end - b.end).reverse().find(t => t.res && t.res.vt1Ok);
+    if (lt) {
+      const r = lt.res, vb = vo2Best(r), cf = testConflict(lt);
+      L.push(`Último teste guiado (${new Date(lt.end).toLocaleDateString('pt-BR')}, ${lt.mode}${lt.caf ? ', com cafeína' : ''}${lt.maximal ? ', até a exaustão' : ''}): VT1 ${Math.round(r.vt1)} bpm${r.vt1Load ? ' @ ' + f1(r.vt1Load) : ''} · VT2 ${r.vt2Ok ? Math.round(r.vt2) + ' bpm' + (r.vt2Load ? ' @ ' + f1(r.vt2Load) : '') : 'não atingido'} · por etapa VT1 ${r.vt1Stage ? Math.round(r.vt1Stage) : '--'} / VT2 ${r.vt2Stage ? Math.round(r.vt2Stage) : '--'} · qualidade ${r.quality} (R² ${r.r2 != null ? r.r2.toFixed(2).replace('.', ',') : '--'}) · FC pico ${r.hrmax || '--'} · VO2máx ${vb ? f1(vb.v) + ' (' + vb.m + ')' : '--'}${r.vo2sub && r.vo2sub.ok === false ? ` · submáx. descartado: ${r.vo2sub.why}` : ''}`);
+      if (cf && cf.msg) L.push(`Verificação: ${cf.msg} Teste fora da mediana das zonas.`);
+    }
+    const P = trainA1Profile(Date.now());
+    if (P) L.push(`α1 dos treinos de cardio (28 d, ${P.n} pontos): ≥0,75 em ≥90% do tempo até ${P.floor || '--'} bpm${P.ceil ? `; maioria <0,75 a partir de ${P.ceil} bpm` : ''}`);
     L.push('\n## Noites (Recovery)');
     const rk = Object.keys(recov).sort().filter(k => k >= dkey(from));
     if (rk.length) for (const k of rk) { const s2 = recStatus(k), x = s2.x; L.push(`- ${k}: RMSSD ${x.rmssd != null ? Math.round(x.rmssd) : '--'} ms, FC rep ${x.rhr != null ? Math.round(x.rhr) : '--'}, sono ${x.sleep != null ? Math.floor(x.sleep / 60) + 'h' + String(x.sleep % 60).padStart(2, '0') : '--'}, resp ${f1(x.resp)}, temp ${x.temp != null ? f1(x.temp) : x.tempDev != null ? 'Δ' + f1(x.tempDev) : '--'} → ${s2.level}${s2.flags.length ? ' (' + s2.flags.join('; ') + ')' : ''}`); }
@@ -2722,8 +2836,8 @@ Regras: baseie-se nos dados; separe o que é dado do que é extrapolação; sem 
       // VO2máx: testes guiados e estimativa diária pela razão de FC (repouso deitado), últimos 60 dias
       try {
         const from = Date.now() - 60 * DAY;
-        o.vo2t = tests.filter(t => t.end >= from && t.res && (t.res.vo2sub || t.res.vo2uth))
-          .map(t => [t.end, t.res.vo2sub ? t.res.vo2sub.v : t.res.vo2uth, t.caf ? 1 : 0]).sort((a, b) => a[0] - b[0]);
+        o.vo2t = tests.filter(t => t.end >= from && vo2Best(t.res))
+          .map(t => [t.end, vo2Best(t.res).v, t.caf ? 1 : 0]).sort((a, b) => a[0] - b[0]);
         const hm = hrMaxRef().v;
         o.vo2u = seriesFor('deitado').filter(p => p.t >= from && p.hr > 30).map(p => [p.t, Math.round(15.3 * hm / p.hr * 10) / 10]);
       } catch (e) {}
@@ -3668,6 +3782,7 @@ Regras: baseie-se nos dados; separe o que é dado do que é extrapolação; sem 
     setTimeout(() => { if (b.isConnected) { delete b.dataset.armed; b.textContent = 'Cancelar teste'; } }, 4000);
   });
   $('testList').addEventListener('click', e => { const b = e.target.closest('[data-tid]'); if (b) openTest(b.dataset.tid); });
+  try { reanalyzeTests(); syncObservedMax(); } catch (e) { console.error(e); }
   $('zmode').value = store.get('zmode', 'pct');
   $('zmode').addEventListener('change', () => {
     if ($('zmode').value === 'limiar' && !(+store.get('zvt1', 0))) {
